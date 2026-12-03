@@ -50,6 +50,12 @@ function renderStories(stories) {
     `;
   }).join("");
 }
+function renderWeather(weather) {
+  document.getElementById("weather-widget").classList.remove("hidden");
+  document.getElementById("weather-temp").textContent = weather.temp;
+  document.getElementById("weather-humid").textContent = weather.humidity;
+  document.getElementById("weather-wind").textContent = weather.wind;
+}
 
 async function fetchStories() {
   try {
@@ -60,6 +66,7 @@ async function fetchStories() {
 
     hideError();
     renderStories(data.stories);
+    renderWeather(data.weather);
     lastFetchTime = Date.now();
     updateUpdatedLabel();
   } catch (err) {
