@@ -15,17 +15,36 @@
     </h1>
     <p id="updated">Waiting for data…</p>
   </header>
-      <div id="weather-widget" class="hidden">
-      <div class="weather-row">
-        <span>🌡️ <span id="weather-temp"></span>°C</span>
-        <span>💧 <span id="weather-humid"></span>%</span>
-        <span>💨 <span id="weather-wind"></span> km/h</span>
-      </div>
-      <div class="weather-loc">Current weather in Dhahran</div>
-    </div>
+  
 
-  <main id="stories">
-    <p class="loading">Loading stories…</p>
+   <main class="dashboard-grid">
+    <!-- Left column: Stories -->
+    <section id="stories">
+      <p class="loading">Loading stories…</p>
+    </section>
+
+    <!-- Right column: Weather Widget -->
+    <aside id="weather-widget" class="hidden">
+      <div class="weather-card">
+        <h2>Dhahran Weather</h2>
+        <div class="weather-icon-large">🌤️</div>
+        
+        <div class="weather-data">
+          <div class="weather-stat">
+            <span class="label">Temp</span>
+            <span class="value"><span id="weather-temp"></span>°C</span>
+          </div>
+          <div class="weather-stat">
+            <span class="label">Humidity</span>
+            <span class="value"><span id="weather-humid"></span>%</span>
+          </div>
+          <div class="weather-stat">
+            <span class="label">Wind</span>
+            <span class="value"><span id="weather-wind"></span> km/h</span>
+          </div>
+        </div>
+      </div>
+    </aside>
   </main>
 
   <p id="error" class="error hidden"></p>
