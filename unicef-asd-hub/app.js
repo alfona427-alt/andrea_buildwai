@@ -1,4 +1,5 @@
 import { supabase } from "./config.js";
+import { initAiCoach } from "./ai-coach.js";
 
 let currentUser = null;
 let currentProfile = null;
@@ -13,16 +14,27 @@ let allBadges = [];
 let reportTarget = null;
 let confirmCallback = null;
 
+// ---- auth dedupe state ----
+let authInitDone = false;
+let lastHandledUserId = null;
+let domReady = false;
+let searchDebounceTimer = null;
+
 const COMMITTEES = ["events", "fundraising", "media", "awareness"];
 const isMod = () => Boolean(currentProfile && (currentProfile.role === "president" || currentProfile.role === "moderator"));
 const isPresident = () => Boolean(currentProfile && currentProfile.role === "president");
 
 document.addEventListener("DOMContentLoaded", () => {
+  domReady = true;
   setupEventListeners();
   initializeAuth();
 });
 
 function setupEventListeners() {
+  initAiCoach(supabase, {
+    fields: { title: "#prop-title", committee: "#prop-committee", description: "#prop-description" },
+    openProposal: () => window.openProposalModal(),
+  });
   document.getElementById("auth-form")?.addEventListener("submit", handleAuthSubmit);
   document.getElementById("logout-btn")?.addEventListener("click", handleSignOut);
   document.getElementById("submit-idea-btn")?.addEventListener("click", handleSubmitIdea);
@@ -33,13 +45,38 @@ function setupEventListeners() {
 }
 
 async function initializeAuth() {
+  // 1) Initial getSession — resolves the stored session (if any)
   const { data: { session } } = await supabase.auth.getSession();
+  lastHandledUserId = session?.user?.id || null;
   await updateAuthState(session?.user || null);
-  supabase.auth.onAuthStateChange(async (_e, s) => updateAuthState(s?.user || null));
+  authInitDone = true;
+
+  // 2) Listener for subsequent auth events, deduped
+  supabase.auth.onAuthStateChange((event, s) => {
+    // Supabase fires INITIAL_SESSION right after getSession() — skip it, we already handled it
+    if (event === "INITIAL_SESSION") return;
+
+    // Token refresh doesn't need a full reload if it's the same user — profile/feed are already loaded
+    if (event === "TOKEN_REFRESHED" && s?.user?.id === lastHandledUserId) {
+      lastHandledUserId = s?.user?.id || null;
+      return;
+    }
+
+    // Skip duplicate SIGNED_IN for the same user (can fire on tab focus in some setups)
+    if (event === "SIGNED_IN" && s?.user?.id === lastHandledUserId) {
+      return;
+    }
+
+    lastHandledUserId = s?.user?.id || null;
+    // Supabase can freeze if other Supabase calls are awaited inside this listener, so run them just after.
+    setTimeout(() => updateAuthState(s?.user || null), 0);
+  });
 }
 
 async function updateAuthState(user) {
+  if (!domReady) return; // guard against DOM race on hard refresh
   currentUser = user;
+
   const portalView = document.getElementById("portal-view");
   const websiteView = document.getElementById("website-view");
   const subnav = document.getElementById("app-subnav");
@@ -57,13 +94,13 @@ async function updateAuthState(user) {
     navOut?.classList.add("hidden");
     navIn?.classList.remove("hidden");
 
-    // STRICTLY SHOW MOD PANEL ONLY IF ROLE IS MODERATOR OR PRESIDENT
+    // Mod panel visibility — inline style ONLY (no class/style conflict)
     if (isMod()) {
       if (modTabBtn) {
         modTabBtn.classList.remove("hidden");
         modTabBtn.style.display = "inline-flex";
       }
-      await loadModPanel();
+      // NOTE: sec-moderation visibility is controlled by switchTab()
     } else {
       if (modTabBtn) {
         modTabBtn.classList.add("hidden");
@@ -76,11 +113,24 @@ async function updateAuthState(user) {
       switchTab("feed");
     }
 
-    await loadIdeasFeed();
-    await loadEvents();
-    await loadSpotlight();
-    await loadAllBadges();
-    await loadUserBadges();
+    // Parallel loads — one failure never blocks the rest
+    const results = await Promise.allSettled([
+      loadIdeasFeed(),
+      loadEvents(),
+      loadSpotlight(),
+      loadAllBadges(),
+      loadUserBadges(),
+    ]);
+    results.forEach((r, i) => {
+      if (r.status === "rejected") {
+        console.error(`[updateAuthState] load #${i} failed:`, r.reason);
+      }
+    });
+
+    // Mod panel load is fire-and-forget; don't block dashboard render
+    if (isMod()) {
+      loadModPanel().catch(err => console.error("[updateAuthState] loadModPanel failed:", err));
+    }
   } else {
     currentProfile = null;
     if (modTabBtn) {
@@ -100,7 +150,19 @@ async function updateAuthState(user) {
 }
 
 async function fetchOrCreateUserProfile(user) {
-  let { data } = await supabase.from("profiles").select("*").eq("id", user.id).maybeSingle();
+  const { data, error } = await supabase
+    .from("profiles")
+    .select("*")
+    .eq("id", user.id)
+    .maybeSingle();
+
+  if (error) {
+    // Most common cause: RLS policy missing or token not yet refreshed.
+    console.error("[fetchOrCreateUserProfile] profiles select error (check RLS):", error);
+    // Don't blindly upsert — leave profile null-ish so UI shows fallback safely
+  }
+
+  let profile = data;
 
   // Fallback username from signup metadata, GitHub username, or email prefix
   const fallbackUsername = (
@@ -111,24 +173,37 @@ async function fetchOrCreateUserProfile(user) {
 
   const fallbackFullname = user.user_metadata?.full_name || fallbackUsername;
 
-  if (!data || !data.username) {
+  if (!profile || !profile.username) {
     if (fallbackUsername) {
-      const { data: upserted } = await supabase
+      const { data: upserted, error: upErr } = await supabase
         .from("profiles")
         .upsert({
           id: user.id,
           username: fallbackUsername,
           full_name: fallbackFullname,
-          auth_provider: user.app_metadata?.provider || "email"
+          auth_provider: user.app_metadata?.provider || "email",
         })
         .select("*")
         .maybeSingle();
-      if (upserted) data = upserted;
+      if (upErr) {
+        console.error("[fetchOrCreateUserProfile] profiles upsert error (check RLS):", upErr);
+      }
+      if (upserted) profile = upserted;
     }
   }
 
-  currentProfile = data || { id: user.id, username: fallbackUsername, role: "member" };
-  document.getElementById("username-modal")?.classList.add("hidden");
+  currentProfile = profile || { id: user.id, username: fallbackUsername, role: "member" };
+
+  // ---- FIX: only hide the onboarding modal when a real username exists ----
+  const usernameModal = document.getElementById("username-modal");
+  const hasUsername = Boolean(currentProfile?.username && currentProfile.username.length > 0);
+  if (usernameModal) {
+    if (hasUsername) {
+      usernameModal.classList.add("hidden");
+    } else {
+      usernameModal.classList.remove("hidden");
+    }
+  }
 
   const displayHandle = currentProfile?.username ? `@${currentProfile.username}` : "—";
   const nav = document.getElementById("nav-username");
@@ -144,17 +219,25 @@ async function fetchOrCreateUserProfile(user) {
 
 async function loadUserBadges() {
   if (!currentUser) return;
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("user_badges")
     .select("badges(name,icon)")
     .eq("user_id", currentUser.id);
+  if (error) {
+    console.error("[loadUserBadges] error:", error);
+    return;
+  }
   currentBadges = (data || []).map(r => r.badges).filter(Boolean);
   const el = document.getElementById("acc-badges-display");
   if (el) el.innerHTML = currentBadges.length ? currentBadges.map(b => `${b.icon} ${b.name}`).join("<br>") : "—";
 }
 
 async function loadAllBadges() {
-  const { data } = await supabase.from("badges").select("*").order("name");
+  const { data, error } = await supabase.from("badges").select("*").order("name");
+  if (error) {
+    console.error("[loadAllBadges] error:", error);
+    return;
+  }
   allBadges = data || [];
   const sel = document.getElementById("badge-select");
   if (sel) sel.innerHTML = allBadges.map(b => `<option value="${b.id}">${b.icon} ${b.name}</option>`).join("");
@@ -163,7 +246,7 @@ async function loadAllBadges() {
 async function handleGitHubSignIn() {
   const { error } = await supabase.auth.signInWithOAuth({
     provider: "github",
-    options: { redirectTo: window.location.href }
+    options: { redirectTo: window.location.href },
   });
   if (error) alert("GitHub Sign-In Error: " + error.message);
 }
@@ -199,9 +282,7 @@ async function handleAuthSubmit(e) {
     const { data, error } = await supabase.auth.signUp({
       email,
       password,
-      options: {
-        data: { username, full_name: fullname }
-      }
+      options: { data: { username, full_name: fullname } },
     });
     if (error) return alert("Sign Up Error: " + error.message);
 
@@ -211,7 +292,7 @@ async function handleAuthSubmit(e) {
           id: data.user.id,
           username,
           full_name: fullname,
-          auth_provider: "email"
+          auth_provider: "email",
         });
         await fetchOrCreateUserProfile(data.user);
       } else {
@@ -250,7 +331,10 @@ async function handleUsernameSubmit(e) {
 
   const provider = currentUser.app_metadata?.provider || "email";
   const { error } = await supabase.from("profiles").upsert({
-    id: currentUser.id, username, full_name: fullname, auth_provider: provider
+    id: currentUser.id,
+    username,
+    full_name: fullname,
+    auth_provider: provider,
   });
   if (error) return alert("Error: " + error.message);
 
@@ -295,9 +379,21 @@ async function handleSubmitIdea() {
   }
 
   const { error } = await supabase.from("ideas").insert([{
-    user_id: currentUser.id, title, committee, description, attachment_url: attachmentPath, status: "pending"
+    user_id: currentUser.id,
+    title,
+    committee,
+    description,
+    attachment_url: attachmentPath,
+    status: "pending",
   }]);
-  if (error) return alert("Error: " + error.message);
+
+  if (error) {
+    // FIX: clean up orphaned upload if insert failed
+    if (attachmentPath) {
+      await supabase.storage.from("idea-attachments").remove([attachmentPath]);
+    }
+    return alert("Error: " + error.message);
+  }
 
   alert("Submitted for executive review!");
   document.getElementById("prop-title").value = "";
@@ -318,6 +414,7 @@ async function loadIdeasFeed() {
     .order("created_at", { ascending: false });
 
   if (error) {
+    console.error("[loadIdeasFeed] error (check FK name + RLS):", error);
     feedEl.innerHTML = `<p class="text-red-500 font-semibold col-span-full">Error: ${escapeHtml(error.message)}</p>`;
     return;
   }
@@ -325,13 +422,17 @@ async function loadIdeasFeed() {
   allIdeas = data || [];
   const approved = allIdeas.filter(i => i.status === "approved");
   const pending = allIdeas.filter(i => i.status === "pending");
-  document.getElementById("stat-approved-count").innerText = approved.length;
-  document.getElementById("stat-pending-count").innerText = pending.length;
+  const approvedEl = document.getElementById("stat-approved-count");
+  const pendingEl = document.getElementById("stat-pending-count");
+  if (approvedEl) approvedEl.innerText = approved.length;
+  if (pendingEl) pendingEl.innerText = pending.length;
 
   renderedIdeas = await Promise.all(approved.map(async (item) => {
     let signedUrl = null;
     if (item.attachment_url) {
-      const { data: s } = await supabase.storage.from("idea-attachments").createSignedUrl(item.attachment_url, 3600);
+      const { data: s } = await supabase.storage
+        .from("idea-attachments")
+        .createSignedUrl(item.attachment_url, 3600);
       signedUrl = s?.signedUrl || null;
     }
     return { ...item, signedUrl };
@@ -461,21 +562,30 @@ window.filterCommittees = function (committee) {
   applyFilters();
 };
 
+// FIX: debounce search so we don't re-render on every keystroke
 window.searchProposals = function () {
-  searchTerm = document.getElementById("feed-search-input")?.value || "";
-  applyFilters();
+  clearTimeout(searchDebounceTimer);
+  searchDebounceTimer = setTimeout(() => {
+    searchTerm = document.getElementById("feed-search-input")?.value || "";
+    applyFilters();
+  }, 200);
 };
 
 async function loadEvents() {
   const grid = document.getElementById("events-grid");
   if (!grid) return;
   const { data, error } = await supabase.from("events").select("*").order("event_date", { ascending: true });
-  if (error) { grid.innerHTML = `<p class="text-red-500">Error: ${escapeHtml(error.message)}</p>`; return; }
+  if (error) {
+    console.error("[loadEvents] error:", error);
+    grid.innerHTML = `<p class="text-red-500">Error: ${escapeHtml(error.message)}</p>`;
+    return;
+  }
 
   const now = new Date();
   const upcoming = (data || []).filter(e => new Date(e.event_date) >= now);
   const past = (data || []).filter(e => new Date(e.event_date) < now);
-  document.getElementById("stat-events-count").innerText = upcoming.length;
+  const statEl = document.getElementById("stat-events-count");
+  if (statEl) statEl.innerText = upcoming.length;
 
   const card = (e) => `
     <div class="border rounded-xl p-4 bg-slate-50">
@@ -514,8 +624,12 @@ async function handleEventSubmit(e) {
   if (!title || !date || !location || !description) return alert("Fill all fields.");
 
   const { error } = await supabase.from("events").insert([{
-    created_by: currentUser.id, title, description,
-    event_date: new Date(date).toISOString(), location, committee
+    created_by: currentUser.id,
+    title,
+    description,
+    event_date: new Date(date).toISOString(),
+    location,
+    committee,
   }]);
   if (error) return alert("Error: " + error.message);
   alert("Event published!");
@@ -525,66 +639,93 @@ async function handleEventSubmit(e) {
 }
 
 async function loadSpotlight() {
+  // FIX: surface errors instead of silently swallowing
   try {
-    const { data } = await supabase.from("monthly_issues").select("*").eq("is_active", true).limit(1).maybeSingle();
-    if (data) {
-      document.getElementById("spotlight-title").innerText = data.title;
-      document.getElementById("spotlight-description").innerText = data.description;
-      if (data.image_url) document.getElementById("spotlight-image").src = data.image_url;
+    const { data, error } = await supabase
+      .from("monthly_issues")
+      .select("*")
+      .eq("is_active", true)
+      .limit(1)
+      .maybeSingle();
+    if (error) {
+      console.error("[loadSpotlight] error:", error);
+      return;
     }
-  } catch (_) {}
+    if (data) {
+      const t = document.getElementById("spotlight-title");
+      const d = document.getElementById("spotlight-description");
+      const img = document.getElementById("spotlight-image");
+      if (t) t.innerText = data.title;
+      if (d) d.innerText = data.description;
+      if (data.image_url && img) img.src = data.image_url;
+    }
+  } catch (err) {
+    console.error("[loadSpotlight] unexpected error:", err);
+  }
 }
 
 async function loadModPanel() {
   if (!isMod()) return;
 
-  const { data: pend } = await supabase
+  // FIX: explicitly clear any stale inline display so the section can show
+  const modSection = document.getElementById("sec-moderation");
+  if (modSection) modSection.style.display = "";
+
+  const { data: pend, error: pendErr } = await supabase
     .from("ideas")
     .select("*, profiles!ideas_user_id_fkey(username)")
     .eq("status", "pending")
     .order("created_at", { ascending: false });
+
+  if (pendErr) console.error("[loadModPanel] pending fetch error:", pendErr);
   pendingIdeas = pend || [];
 
   const cont = document.getElementById("pending-ideas-container");
-  if (cont) cont.innerHTML = pendingIdeas.length ? pendingIdeas.map(p => `
-    <div class="border rounded-lg p-3 bg-amber-50">
-      <div class="flex justify-between items-start">
-        <div>
-          <h5 class="font-bold text-sm">${escapeHtml(p.title)} <span class="text-xs bg-blue-100 text-[#008CC3] px-2 py-0.5 rounded uppercase">${escapeHtml(p.committee)}</span></h5>
-          <p class="text-xs text-slate-600 mt-1">${escapeHtml(p.description)}</p>
-          <p class="text-[10px] text-slate-400 mt-1">by @${escapeHtml(p.profiles?.username || "?")}</p>
-        </div>
-        <div class="flex space-x-2 ml-2">
-          <button onclick="approveIdea('${p.id}')" class="px-3 py-1 bg-emerald-600 text-white text-xs font-bold rounded touch-btn" title="Approve">✓</button>
-          <button onclick="rejectIdea('${p.id}')" class="px-3 py-1 bg-amber-600 text-white text-xs font-bold rounded touch-btn" title="Reject">✗</button>
-          <button onclick="deleteIdea('${p.id}')" class="px-3 py-1 bg-red-600 text-white text-xs font-bold rounded touch-btn" title="Delete"><i class="fa-solid fa-trash-can"></i></button>
+  if (cont) {
+    cont.innerHTML = pendingIdeas.length ? pendingIdeas.map(p => `
+      <div class="border rounded-lg p-3 bg-amber-50">
+        <div class="flex justify-between items-start">
+          <div>
+            <h5 class="font-bold text-sm">${escapeHtml(p.title)} <span class="text-xs bg-blue-100 text-[#008CC3] px-2 py-0.5 rounded uppercase">${escapeHtml(p.committee)}</span></h5>
+            <p class="text-xs text-slate-600 mt-1">${escapeHtml(p.description)}</p>
+            <p class="text-[10px] text-slate-400 mt-1">by @${escapeHtml(p.profiles?.username || "?")}</p>
+          </div>
+          <div class="flex space-x-2 ml-2">
+            <button onclick="approveIdea('${p.id}')" class="px-3 py-1 bg-emerald-600 text-white text-xs font-bold rounded touch-btn" title="Approve">✓</button>
+            <button onclick="rejectIdea('${p.id}')" class="px-3 py-1 bg-amber-600 text-white text-xs font-bold rounded touch-btn" title="Reject">✗</button>
+            <button onclick="deleteIdea('${p.id}')" class="px-3 py-1 bg-red-600 text-white text-xs font-bold rounded touch-btn" title="Delete"><i class="fa-solid fa-trash-can"></i></button>
+          </div>
         </div>
       </div>
-    </div>
-  `).join("") : `<p class="text-xs text-slate-400">No pending proposals.</p>`;
+    `).join("") : `<p class="text-xs text-slate-400">No pending proposals.</p>`;
+  }
 
-  const { data: reps } = await supabase
+  const { data: reps, error: repsErr } = await supabase
     .from("reports")
     .select("*, profiles!reports_reporter_id_fkey(username)")
     .eq("status", "open")
     .order("created_at", { ascending: false });
 
+  if (repsErr) console.error("[loadModPanel] reports fetch error:", repsErr);
+
   const rc = document.getElementById("reports-container");
-  if (rc) rc.innerHTML = (reps || []).length ? reps.map(r => `
-    <div class="border rounded-lg p-3 bg-red-50">
-      <div class="flex justify-between items-start">
-        <div>
-          <h5 class="font-bold text-sm">${escapeHtml(r.reason)} — ${escapeHtml(r.target_type)}</h5>
-          <p class="text-xs text-slate-600">${escapeHtml(r.details || "")}</p>
-          <p class="text-[10px] text-slate-400">by @${escapeHtml(r.profiles?.username || "?")}</p>
-        </div>
-        <div class="flex space-x-2">
-          <button onclick="resolveReport('${r.id}','dismissed')" class="px-3 py-1 bg-slate-500 text-white text-xs font-bold rounded touch-btn">Dismiss</button>
-          <button onclick="resolveReport('${r.id}','resolved')" class="px-3 py-1 bg-emerald-600 text-white text-xs font-bold rounded touch-btn">Resolve</button>
+  if (rc) {
+    rc.innerHTML = (reps || []).length ? reps.map(r => `
+      <div class="border rounded-lg p-3 bg-red-50">
+        <div class="flex justify-between items-start">
+          <div>
+            <h5 class="font-bold text-sm">${escapeHtml(r.reason)} — ${escapeHtml(r.target_type)}</h5>
+            <p class="text-xs text-slate-600">${escapeHtml(r.details || "")}</p>
+            <p class="text-[10px] text-slate-400">by @${escapeHtml(r.profiles?.username || "?")}</p>
+          </div>
+          <div class="flex space-x-2">
+            <button onclick="resolveReport('${r.id}','dismissed')" class="px-3 py-1 bg-slate-500 text-white text-xs font-bold rounded touch-btn">Dismiss</button>
+            <button onclick="resolveReport('${r.id}','resolved')" class="px-3 py-1 bg-emerald-600 text-white text-xs font-bold rounded touch-btn">Resolve</button>
+          </div>
         </div>
       </div>
-    </div>
-  `).join("") : `<p class="text-xs text-slate-400">No open reports.</p>`;
+    `).join("") : `<p class="text-xs text-slate-400">No open reports.</p>`;
+  }
 }
 
 window.approveIdea = async (id) => {
@@ -622,7 +763,9 @@ window.assignBadge = async () => {
   if (!profile) return alert("User not found.");
 
   const { error } = await supabase.from("user_badges").upsert({
-    user_id: profile.id, badge_id: badgeId, assigned_by: currentUser.id
+    user_id: profile.id,
+    badge_id: badgeId,
+    assigned_by: currentUser.id,
   });
   if (error) return alert("Error: " + error.message);
   alert("Badge assigned!");
@@ -654,8 +797,11 @@ window.submitReport = async () => {
   const reason = document.getElementById("report-reason").value;
   const details = document.getElementById("report-details").value.trim();
   const { error } = await supabase.from("reports").insert([{
-    reporter_id: currentUser.id, target_type: reportTarget.type,
-    target_id: reportTarget.id, reason, details
+    reporter_id: currentUser.id,
+    target_type: reportTarget.type,
+    target_id: reportTarget.id,
+    reason,
+    details,
   }]);
   if (error) return alert("Error: " + error.message);
   alert("Report submitted.");
@@ -668,7 +814,7 @@ function escapeHtml(str) {
 }
 
 const PRIVACY_POLICY_HTML = `
-  <p class="text-xs text-slate-500"><strong>Effective date:</strong> 11/10/2026 &nbsp;|&nbsp; <strong>Data controller:</strong> UNICEF Club, American School of Dhahran (ASD) &nbsp;|&nbsp; <strong>Contact:</strong> unicef@unicef.asd</p>
+  <p class="text-xs text-slate-500"><strong>Effective date:</strong> December 13, 2026 &nbsp;|&nbsp; <strong>Data controller:</strong> UNICEF Club, American School of Dhahran (ASD) &nbsp;|&nbsp; <strong>Contact:</strong> unicef@unicef.asd</p>
   <p>This policy explains what information the UNICEF ASD Chapter Hub ("the Hub," "we," "us") collects, why, who can see it, and what you can ask us to do with it. It is consistent with ASD's privacy policy.</p>
 
   <h4 class="font-bold text-slate-800 pt-2">1. Who can use the Hub</h4>
@@ -696,7 +842,7 @@ const PRIVACY_POLICY_HTML = `
     <li>Members can see approved ideas and their own pending submissions.</li>
     <li>Moderators and the President (Admin) can see all content, review reports, and manage the approval queue.</li>
     <li>Uploaded files are private. They become downloadable only after the related proposal is approved.</li>
-    <li>We do not sell or share your data with third parties. Our only service providers are Supabase (database, authentication, and file storage, hosted in Southeast Asia) and, if you choose it, GitHub (sign-in only).</li>
+    <li>We do not sell or share your data with third parties. Our only service providers are Supabase (database, authentication, and file storage, hosted in Southeast Asia) if you choose it, GitHub (sign-in only), and, if you use the AI Proposal Coach, OpenAI, which receives the messages you type to the coach. Do not type personal information into the coach.</li>
   </ul>
 
   <h4 class="font-bold text-slate-800 pt-2">5. Uploads and other people's information</h4>
@@ -744,14 +890,17 @@ window.closeConfirm = () => {
   document.getElementById("confirm-modal").classList.add("hidden");
   confirmCallback = null;
 };
+
+// FIX: use closest() so clicks on child icons still work
 document.addEventListener("click", (e) => {
-  if (e.target.id === "confirm-ok-btn" && confirmCallback) {
+  if (e.target.closest("#confirm-ok-btn") && confirmCallback) {
     const cb = confirmCallback;
     closeConfirm();
     cb();
   }
 });
 
+// FIX: use ONLY inline display — no class/style conflict
 window.switchTab = function (tabName) {
   if (tabName === "moderation" && !isMod()) {
     tabName = "feed";
@@ -760,13 +909,9 @@ window.switchTab = function (tabName) {
     const sec = document.getElementById(`sec-${t}`);
     const btn = document.getElementById(`tab-btn-${t}`);
     if (sec) {
-      if (t === "moderation" && !isMod()) {
-        sec.classList.add("hidden");
-        sec.style.display = "none";
-      } else {
-        sec.classList.toggle("hidden", t !== tabName);
-        sec.style.display = t === tabName ? "block" : "none";
-      }
+      const shouldShow = (t === tabName) && !(t === "moderation" && !isMod());
+      sec.classList.toggle("hidden", !shouldShow);
+      sec.style.display = shouldShow ? "block" : "none";
     }
     if (btn) {
       btn.className = t === tabName
