@@ -30,11 +30,22 @@ document.addEventListener("DOMContentLoaded", () => {
   initializeAuth();
 });
 
+const lockedForms = new Set();
+
 function setupEventListeners() {
   initAiCoach(supabase, {
     fields: { title: "#prop-title", committee: "#prop-committee", description: "#prop-description" },
     openProposal: () => window.openProposalModal(),
   });
+  // Back button: never show a cached page from a previous user.
+  window.addEventListener("pageshow", (ev) => { if (ev.persisted) location.reload(); });
+  // Friendly message when the internet drops.
+  const banner = document.createElement("div");
+  banner.className = "hidden fixed bottom-4 inset-x-4 z-[100] bg-amber-500 text-white text-sm font-bold text-center rounded-lg p-3";
+  banner.textContent = "You're offline. Check your internet connection, then try again.";
+  document.body.appendChild(banner);
+  window.addEventListener("offline", () => banner.classList.remove("hidden"));
+  window.addEventListener("online", () => banner.classList.add("hidden"));
   document.getElementById("auth-form")?.addEventListener("submit", handleAuthSubmit);
   document.getElementById("logout-btn")?.addEventListener("click", handleSignOut);
   document.getElementById("submit-idea-btn")?.addEventListener("click", handleSubmitIdea);
@@ -192,7 +203,8 @@ async function fetchOrCreateUserProfile(user) {
     }
   }
 
-  currentProfile = profile || { id: user.id, username: fallbackUsername, role: "member" };
+  const { data: roleRow } = await supabase.from("user_roles").select("role").eq("user_id", user.id).maybeSingle();
+  currentProfile = { ...(profile || { id: user.id, username: fallbackUsername }), role: roleRow?.role || "member" };
 
   // ---- FIX: only hide the onboarding modal when a real username exists ----
   const usernameModal = document.getElementById("username-modal");
@@ -229,7 +241,7 @@ async function loadUserBadges() {
   }
   currentBadges = (data || []).map(r => r.badges).filter(Boolean);
   const el = document.getElementById("acc-badges-display");
-  if (el) el.innerHTML = currentBadges.length ? currentBadges.map(b => `${b.icon} ${b.name}`).join("<br>") : "—";
+  if (el) el.innerHTML = currentBadges.length ? currentBadges.map(b => `${escapeHtml(b.icon)} ${escapeHtml(b.name)}`).join("<br>") : "—";
 }
 
 async function loadAllBadges() {
@@ -240,7 +252,7 @@ async function loadAllBadges() {
   }
   allBadges = data || [];
   const sel = document.getElementById("badge-select");
-  if (sel) sel.innerHTML = allBadges.map(b => `<option value="${b.id}">${b.icon} ${b.name}</option>`).join("");
+  if (sel) sel.innerHTML = allBadges.map(b => `<option value="${escapeHtml(b.id)}">${escapeHtml(b.icon)} ${escapeHtml(b.name)}</option>`).join("");
 }
 
 async function handleGitHubSignIn() {
@@ -276,8 +288,8 @@ async function handleAuthSubmit(e) {
     if (!/^[a-zA-Z0-9_]{3,20}$/.test(username)) return alert("Username must be 3-20 chars (letters/numbers/_).");
     if (!isStrongPassword(password)) return alert("Password must be 8+ chars with lowercase, uppercase, and a number.");
 
-    const { data: existing } = await supabase.from("profiles").select("id").eq("username", username).maybeSingle();
-    if (existing) return alert("Username already taken.");
+    const { data: free } = await supabase.rpc("username_available", { name: username });
+    if (free === false) return alert("Username already taken.");
 
     const { data, error } = await supabase.auth.signUp({
       email,
@@ -285,6 +297,7 @@ async function handleAuthSubmit(e) {
       options: { data: { username, full_name: fullname } },
     });
     if (error) return alert("Sign Up Error: " + error.message);
+    if (data.user && data.user.identities && data.user.identities.length === 0) return alert("That email already has an account. Try signing in.");
 
     if (data.user) {
       if (data.session) {
@@ -354,7 +367,14 @@ async function handleChangePassword(e) {
   e.target.reset();
 }
 
-async function handleSubmitIdea() {
+async function handleSubmitIdea(e) {
+  e?.preventDefault?.();
+  if (lockedForms.has("handleSubmitIdea")) return;
+  lockedForms.add("handleSubmitIdea");
+  try { await handleSubmitIdeaInner(e); } finally { lockedForms.delete("handleSubmitIdea"); }
+}
+
+async function handleSubmitIdeaInner(e) {
   if (!currentUser) return alert("Please sign in.");
   const title = document.getElementById("prop-title").value.trim();
   const committee = document.getElementById("prop-committee").value;
@@ -363,6 +383,7 @@ async function handleSubmitIdea() {
   const file = fileInput?.files[0];
 
   if (!title || !description) return alert("Fill title & description.");
+  if (title.length > 120 || description.length > 4000) return alert("Title max 120 characters, description max 4000.");
   if (!COMMITTEES.includes(committee)) return alert("Invalid committee.");
 
   let attachmentPath = null;
@@ -371,7 +392,7 @@ async function handleSubmitIdea() {
     const ALLOWED = ["image/jpeg", "image/png", "image/gif", "image/webp", "application/pdf", "text/plain"];
     if (file.size > MAX) return alert("Max 5MB.");
     if (!ALLOWED.includes(file.type)) return alert("Allowed: image, PDF, txt.");
-    const ext = file.name.split(".").pop();
+    const ext = { "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp", "application/pdf": "pdf", "text/plain": "txt" }[file.type];
     const path = `${currentUser.id}/${Date.now()}.${ext}`;
     const { error: upErr } = await supabase.storage.from("idea-attachments").upload(path, file);
     if (upErr) return alert("Upload error: " + upErr.message);
@@ -614,6 +635,13 @@ async function loadEvents() {
 }
 
 async function handleEventSubmit(e) {
+  e?.preventDefault?.();
+  if (lockedForms.has("handleEventSubmit")) return;
+  lockedForms.add("handleEventSubmit");
+  try { await handleEventSubmitInner(e); } finally { lockedForms.delete("handleEventSubmit"); }
+}
+
+async function handleEventSubmitInner(e) {
   e.preventDefault();
   if (!currentUser) return alert("Please sign in.");
   const title = document.getElementById("evt-title").value.trim();
@@ -772,16 +800,16 @@ window.assignBadge = async () => {
 };
 
 window.updateUserRole = async () => {
-  if (!isMod()) return;
+  if (!isPresident()) return alert("Only the President can change roles.");
   const uname = document.getElementById("role-username").value.trim().replace(/^@/, "");
   const role = document.getElementById("role-select").value;
   if (!uname) return alert("Enter username.");
-  if (role === "president" && !isPresident()) return alert("Only the President can promote to President.");
+  if (role === "president") return alert("There can only be one President.");
 
   const { data: profile } = await supabase.from("profiles").select("id").eq("username", uname).maybeSingle();
   if (!profile) return alert("User not found.");
 
-  const { error } = await supabase.from("profiles").update({ role }).eq("id", profile.id);
+  const { error } = await supabase.rpc("set_user_role", { target: profile.id, new_role: role });
   if (error) return alert("Error: " + error.message);
   alert("Role updated!");
 };
@@ -842,7 +870,7 @@ const PRIVACY_POLICY_HTML = `
     <li>Members can see approved ideas and their own pending submissions.</li>
     <li>Moderators and the President (Admin) can see all content, review reports, and manage the approval queue.</li>
     <li>Uploaded files are private. They become downloadable only after the related proposal is approved.</li>
-    <li>We do not sell or share your data with third parties. Our only service providers are Supabase (database, authentication, and file storage, hosted in Southeast Asia) if you choose it, GitHub (sign-in only), and, if you use the AI Proposal Coach, OpenAI, which receives the messages you type to the coach. Do not type personal information into the coach.</li>
+    <li>We do not sell or share your data with third parties. Our only service providers are Supabase (database, authentication, and file storage, hosted in Southeast Asia) if you choose it, GitHub (sign-in only), and, if you use the AI Proposal Coach, Anthropic (the maker of Claude), which receives the messages you type to the coach. Do not type personal information into the coach.</li>
   </ul>
 
   <h4 class="font-bold text-slate-800 pt-2">5. Uploads and other people's information</h4>
